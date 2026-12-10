@@ -1281,3 +1281,14 @@
 ||z6v2p9a8.bkcdn.net^$important
 ||zpu.samsungelectronics.com^$important
 ||unified.adsafeprotected.com^$important
+||ev.ganet.ai^$important
+||cdn-launcher-remote-config.shalltry.com^$important
+||id5-sync.com^$important
+||sdkopmetrics-us.dsp-api.moloco.com^$important
+||tiktok.adsmeasurement.com^$important
+||ups.im-apps.net^$important
+||liveops.voodoo-tech.io^$important
+||gumi.criteo.com^$important
+||api16-event-sg2-b.pangle.io^$important
+||res.toolmatrix.plus^$important
+||hm.baidu.com^$important
