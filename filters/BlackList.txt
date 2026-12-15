@@ -1292,3 +1292,14 @@
 ||api16-event-sg2-b.pangle.io^$important
 ||res.toolmatrix.plus^$important
 ||hm.baidu.com^$important
+||8a81eebba889.cdn4.forter.com^$important
+||got.prod-gcp-eu-west4-1.pubnative.net^$important
+||sentry-prod.branch.io^$important
+||siteintercept.qualtrics.com^$important
+||tag-logger.demandbase.com^$important
+||zn3n5vyia1vy8b4ly-adobe.siteintercept.qualtrics.com^$important
+||cdn0.forter.com^$important
+||cdn123.forter.com^$important
+||cdn6.forter.com^$important
+||eqt-gc.rendering.sharethrough.com^$important
+||^$important
