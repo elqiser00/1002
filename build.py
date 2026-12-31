@@ -4,8 +4,11 @@
 Adguard-Adblock-only Builder
 - Pure Domains Only (Zero Regex, Zero Headers)
 - Literal De-duplication
-- Universal Parent Removal: For ANY blocked domain, remove its parents from both Block and Allow lists.
-- Exact Match Block Wins.
+- Platforms kept open: المواقع الكبيرة اللي في PLATFORMS مبتتحظرش أبداً،
+  فالصفحة نفسها تفتح، وإعلاناتها (ads.facebook.com مثلاً) تفضل محظورة.
+- Safe De-dup: أي دومين محظور وأبوه محظور كمان بيتشال، لأن الأب بيغطيه.
+- Public Suffix aware: co.uk / com.au / gov.uk ... مش بتتحسب "أب" يتشال.
+- Exception (@@) wins, exactly like AdGuard does.
 """
 
 import os
@@ -15,6 +18,7 @@ import gzip
 import time
 import zipfile
 import tarfile
+import ipaddress
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -25,6 +29,28 @@ MAX_BYTES   = 90 * 1024 * 1024
 TIMEOUT     = 300
 MAX_RETRIES = 3
 CHUNK_SIZE  = 1024 * 1024
+
+# ═══════════════════════════════════════════════════════════════
+# 🛡️ المواقع اللي لازم تفضل مفتوحة — عدّل هنا وبس.
+# ضيف الدومين الأساسي للموقع، مش السبدومين.
+# ═══════════════════════════════════════════════════════════════
+PLATFORMS = {
+    "facebook.com", "instagram.com", "messenger.com", "whatsapp.com",
+    "tiktok.com", "youtube.com", "twitter.com", "x.com", "snapchat.com",
+    "telegram.org", "linkedin.com", "reddit.com", "pinterest.com",
+    "discord.com", "twitch.tv", "google.com", "apple.com", "microsoft.com",
+}
+
+# طريقة حماية المواقع دي:
+#   "drop"   = نشيل دومين الموقع من قائمة الحظر بس. الصفحة تفتح،
+#              وإعلاناته (ads.facebook.com) تفضل محظورة.
+#   "except" = نشيله ونضيف @@||facebook.com^ كمان، وكمان نشيل كل السبدومينات
+#              اللي تحته. الموقع يفضل مفتوح حتى لو ليستة تانية حظرته،
+#              بس ساعتها إعلاناته اللي تحته بتتفتح كمان.
+PLATFORM_MODE = "drop"
+
+# لو حبيت الحظر يكسب على الاستثناء في التطابق الحرفي، خليها False
+EXCEPTION_WINS = True
 
 DOMAIN_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
@@ -39,6 +65,73 @@ SKIP_HOSTS = {
     "0.0.0.0", "127.0.0.1", "::1", "255.255.255.255",
 }
 
+# ═══════════════════════════════════════════════════════════════
+# Public suffixes: مستويات النطاق العامة اللي مينفعش تتشال كـ"أب"
+# (co.uk, com.au, gov.eg ...). لو ناقص حاجة زودها هنا.
+# ═══════════════════════════════════════════════════════════════
+CC_SLD = {
+    "co", "com", "net", "org", "gov", "edu", "ac", "mil", "sch", "ne", "or",
+    "go", "gob", "gouv", "govt", "nic", "nom", "web", "info", "biz", "ltd",
+    "plc", "me", "in", "id", "gen", "firm", "store", "arts", "rec", "res",
+    "tm", "asso", "presse", "med", "k12", "int", "gv", "muni", "nhs", "police",
+    "mod", "parliament", "judiciary", "dr", "lg", "cc", "lib", "npo",
+}
+
+EXTRA_SUFFIXES = {
+    "nhs.uk", "police.uk", "mod.uk", "ltd.uk", "plc.uk", "me.uk", "net.uk",
+    "org.uk", "sch.uk", "judiciary.uk", "parliament.uk", "pvt.k12.ma.us",
+    "state.ma.us", "gen.ma.us", "k12.ak.us", "k12.ca.us",
+}
+
+def is_public_suffix(d: str) -> bool:
+    if not d: return True
+    labels = d.split(".")
+    n = len(labels)
+    if n == 1: return True
+    if d in EXTRA_SUFFIXES: return True
+    if n == 2:
+        sld, tld = labels[0], labels[1]
+        if (len(tld) == 2 and tld.isalpha()) or tld.startswith("xn--"):
+            if sld in CC_SLD: return True
+    return False
+
+def parent_domains(d: str):
+    """الآباء الحقيقيين للدومين، من الأقرب للأبعد، وبيقف عند مستوى النطاق العام."""
+    parts = d.split(".")
+    out = []
+    for i in range(1, len(parts)):
+        parent = ".".join(parts[i:])
+        if is_public_suffix(parent): break
+        out.append(parent)
+    return out
+
+def valid_domain(d: str) -> bool:
+    if not d or len(d) > 253: return False
+    if not DOMAIN_RE.match(d): return False
+    tld = d.rsplit(".", 1)[-1]
+    if len(tld) < 2: return False
+    if not (tld.isalpha() or tld.startswith("xn--")): return False
+    return True
+
+def is_ip_literal(s: str) -> bool:
+    t = s.strip().strip("[]")
+    if not t: return False
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", t): return True
+    if ":" in t:
+        try:
+            ipaddress.ip_address(t)
+            return True
+        except ValueError:
+            return False
+    return False
+
+COSMETIC_MARKERS = ("##", "#@#", "#?#", "#$#", "#%#", "#@?#", "#@$#")
+
+def is_cosmetic(s: str) -> bool:
+    for marker in COSMETIC_MARKERS:
+        if marker in s: return True
+    return False
+
 def is_complex_or_regex(s: str) -> bool:
     if not s: return True
     if s.startswith("/") or s.endswith("/"): return True
@@ -46,6 +139,8 @@ def is_complex_or_regex(s: str) -> bool:
     if core.startswith("@@"): core = core[2:]
     if core.startswith("||"): core = core[2:]
     elif core.startswith("|"): core = core[1:]
+    # شيل السكيم قبل فحص الشرطة، عشان سطر زي http://example.com يتقري دومين
+    core = re.sub(r"^[a-z][a-z0-9+.\-]*://", "", core, flags=re.I)
     core = re.sub(r'\$.*$', '', core)
     core = core.rstrip("^|")
     if "/" in core: return True
@@ -136,7 +231,6 @@ def fetch_full(session, url):
         if "||" not in text and "0.0.0.0" not in text: return None, 0, False
     return text, len(body), True
 
-HOSTS_IP_RE    = re.compile(r"^([0-9a-fA-F:.]+)\s+([^\s#]+)")
 ADBLOCK_DOM_RE = re.compile(r"^([a-z0-9][a-z0-9.\-]*[a-z0-9])", re.I)
 
 def clean_domain(d: str) -> str:
@@ -147,13 +241,9 @@ def clean_domain(d: str) -> str:
 def extract_domain(s):
     if not s or len(s) > 1024: return None, None
     if s.startswith("!") or s.startswith("#") or (s.startswith("[") and s.endswith("]")): return None, None
+    if is_cosmetic(s): return None, None
+    if is_ip_literal(s): return None, None
     if is_complex_or_regex(s): return None, None
-
-    m = HOSTS_IP_RE.match(s)
-    if m:
-        host = clean_domain(m.group(2))
-        if not host or host in SKIP_HOSTS or not DOMAIN_RE.match(host): return None, None
-        return host, False
 
     allowed_flag = False
     if s.startswith("@@"):
@@ -170,12 +260,12 @@ def extract_domain(s):
         if m: domain = m.group(1)
     else:
         tmp = re.sub(r"^https?://", "", s, flags=re.I)
-        tmp = re.split(r"[/:?#&\s]", tmp)[0]
+        tmp = re.split(r"[/:?#&\s]", tmp)[0].strip(".")
         if DOMAIN_RE.match(tmp): domain = tmp
 
     if not domain: return None, None
     domain = clean_domain(domain)
-    if not domain or domain in SKIP_HOSTS or not DOMAIN_RE.match(domain): return None, None
+    if not valid_domain(domain): return None, None
     return domain, allowed_flag
 
 def write_output(blocked_domains, allowed_domains, out_dir, max_bytes):
@@ -189,7 +279,7 @@ def write_output(blocked_domains, allowed_domains, out_dir, max_bytes):
     header = (
         "[Adblock Plus 2.0]\n"
         "! Title: Adguard Adblock only\n"
-        "! Description: Pure Domains (Universal Parent Removal)\n"
+        "! Description: Pure Domains (Platforms kept open + Safe De-dup)\n"
         f"! Blocked domains: {len(blocked_domains)}\n"
         f"! Allowed domains: {len(allowed_domains)}\n"
         f"! Total domains:   {total}\n"
@@ -227,14 +317,88 @@ def write_output(blocked_domains, allowed_domains, out_dir, max_bytes):
     flush()
     return files
 
+def build_final_lists(blocked, allowed, platforms):
+    """القانون كله في مكان واحد، وبيترجع كمان الأرقام للطبع."""
+    final_blocked = set(blocked)
+    final_allowed = set(allowed)
+    stats = {
+        "platform_hits": set(),
+        "covered_by_allow": set(),
+        "redundant_blocked": set(),
+        "redundant_allowed": set(),
+    }
+
+    # 1. المواقع الكبيرة في PLATFORMS مبتتحظرش. بنشيلها من الحظر بس،
+    #    مش بنشيل آباء أي دومين تاني — عشان محرومش نحظر شبكات إعلانات زي
+    #    doubleclick.net لمجرد إن ليها سبدومينات محظورة.
+    keep_open = set(platforms) | {"www." + p for p in platforms}
+    stats["platform_hits"] = {d for d in final_blocked if d in keep_open}
+    final_blocked -= keep_open
+
+    if PLATFORM_MODE == "except":
+        under_platform = set()
+        for d in final_blocked:
+            for p in parent_domains(d):
+                if p in platforms:
+                    under_platform.add(d)
+                    break
+        stats["platform_hits"] |= under_platform
+        final_blocked -= under_platform
+        for p in sorted(platforms):
+            final_allowed.add(p)
+
+    # 2. أي دومين محظور بيغطيه استثناء موجود مش محتاج سطر (الاستثناء بيكسب)
+    for d in final_blocked:
+        if EXCEPTION_WINS and d in final_allowed:
+            stats["covered_by_allow"].add(d)
+            continue
+        for p in parent_domains(d):
+            if p in final_allowed:
+                stats["covered_by_allow"].add(d)
+                break
+    final_blocked -= stats["covered_by_allow"]
+    if not EXCEPTION_WINS:
+        final_allowed -= final_blocked
+
+    # 3. التوفير الآمن: دومين محظور وأبوه محظور كمان بيتشال، الأب بيغطيه
+    for d in final_blocked:
+        for p in parent_domains(d):
+            if p in final_blocked:
+                stats["redundant_blocked"].add(d)
+                break
+    final_blocked -= stats["redundant_blocked"]
+
+    # 4. نفس الحكاية للسماح: استثناء أبوه مسموح مش محتاج سطر لوحده
+    for d in final_allowed:
+        for p in parent_domains(d):
+            if p in final_allowed:
+                stats["redundant_allowed"].add(d)
+                break
+    final_allowed -= stats["redundant_allowed"]
+
+    return final_blocked, final_allowed, stats
+
 def main():
     print("=" * 60)
-    print("  Adguard-Adblock-only  |  Universal Parent Removal")
+    print("  Adguard-Adblock-only  |  Platforms kept open")
     print("=" * 60)
+
+    global PLATFORM_MODE
+    if PLATFORM_MODE not in ("drop", "except"):
+        print(f"  ⚠️ PLATFORM_MODE غير معروف ({PLATFORM_MODE!r}) — هستخدم drop")
+        PLATFORM_MODE = "drop"
+
+    platforms = set()
+    for p in PLATFORMS:
+        p = str(p).strip().lower().strip(".")
+        if valid_domain(p):
+            platforms.add(p)
+        else:
+            print(f"  ⚠️ تجاهلت دومين مش صالح في PLATFORMS: {p!r}")
 
     session = build_session()
     blocked, allowed = set(), set()
-    
+
     urls = read_urls(LIST_FILE)
     print(f"\n[+] عدد الروابط في list2.txt: {len(urls)}\n")
 
@@ -246,14 +410,15 @@ def main():
         for line in text.splitlines():
             s = line.strip()
             if not s or len(s) > 1024: continue
-            if s.startswith("!") or s.startswith("#") or (s.startswith("[") and s.endswith("]")): continue
-            if is_complex_or_regex(s): continue
+            if s.startswith("!") or s.startswith("#"): continue
+            if s.startswith("[") and s.endswith("]"): continue
+            if is_cosmetic(s): continue
 
             for part in re.split(r'\s+', s):
                 if not part: continue
                 domain, allowed_flag = extract_domain(part)
                 if not domain: continue
-                
+
                 if allowed_flag:
                     allowed.add(domain)
                 else:
@@ -262,23 +427,7 @@ def main():
     # ═══════════════════════════════════════════════════════
     # 🔥 تطبيق القانون على أي دومين في العالم:
     # ═══════════════════════════════════════════════════════
-    final_blocked = set(blocked)
-    final_allowed = set(allowed)
-
-    # 1. الحظر يكسب في حالة التطابق الحرفي (لو الدومين موجود في الاتنين، يفضل محظور)
-    final_allowed -= final_blocked
-
-    # 2. نجيب الآباء لأي دومين محظور ونشيلهم من الاتنين (الحظر والسماح)
-    parents_to_remove = set()
-    for d in final_blocked:
-        parts = d.split('.')
-        # i=1 يبدأ من الأب المباشر، len(parts)-1 عشان ميلمسش الـ TLD (زي .com)
-        for i in range(1, len(parts) - 1):
-            parent = ".".join(parts[i:])
-            parents_to_remove.add(parent)
-
-    final_blocked -= parents_to_remove
-    final_allowed -= parents_to_remove
+    final_blocked, final_allowed, stats = build_final_lists(blocked, allowed, platforms)
 
     final_blocked_list = sorted(final_blocked)
     final_allowed_list = sorted(final_allowed)
@@ -286,7 +435,10 @@ def main():
     print("\n" + "=" * 60)
     print(f"  🚫 الدومينات المحظورة: {len(final_blocked_list):,}")
     print(f"  ✅ الدومينات المسموحة: {len(final_allowed_list):,}")
-    print(f"  ✂️ آباء اتشالت من القائمتين: {len(parents_to_remove):,}")
+    print(f"  🛡️ مواقع اتفتحت (PLATFORMS): {len(stats['platform_hits']):,}")
+    print(f"  🧹 محظورين اتشالوا لأن استثناء بيغطيهم: {len(stats['covered_by_allow']):,}")
+    print(f"  🧹 أبناء محظورين اتشالوا (الأب محظور): {len(stats['redundant_blocked']):,}")
+    print(f"  🧹 استثناءات مكررة اتشالت: {len(stats['redundant_allowed']):,}")
     print("=" * 60)
 
     print("\n[+] كتابة الملفات...")
