@@ -4,6 +4,7 @@
 Adguard-Adblock-only Builder
 - Pure Domains Only (Zero Regex, Zero Headers)
 - Literal De-duplication
+- Low memory: SQLite on disk instead of 1.3M domains in RAM.
 - Platforms kept open: المواقع الكبيرة اللي في PLATFORMS مبتتحظرش أبداً،
   فالصفحة نفسها تفتح، وإعلاناتها (ads.facebook.com مثلاً) تفضل محظورة.
 - Safe De-dup: أي دومين محظور وأبوه محظور كمان بيتشال، لأن الأب بيغطيه.
@@ -19,6 +20,9 @@ import time
 import zipfile
 import tarfile
 import ipaddress
+import sqlite3
+import tempfile
+import shutil
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -268,20 +272,21 @@ def extract_domain(s):
     if not valid_domain(domain): return None, None
     return domain, allowed_flag
 
-def write_output(blocked_domains, allowed_domains, out_dir, max_bytes):
+def write_output(con, out_dir, max_bytes, n_blocked, n_allowed):
+    """نفس الهيدر ونفس التقسيم، بس القراءة من الداتابيز سطر سطر."""
     os.makedirs(out_dir, exist_ok=True)
     for f in os.listdir(out_dir):
         if f.endswith(".txt"):
             try: os.remove(os.path.join(out_dir, f))
             except OSError: pass
 
-    total = len(blocked_domains) + len(allowed_domains)
+    total = n_blocked + n_allowed
     header = (
         "[Adblock Plus 2.0]\n"
         "! Title: Adguard Adblock only\n"
         "! Description: Pure Domains (Platforms kept open + Safe De-dup)\n"
-        f"! Blocked domains: {len(blocked_domains)}\n"
-        f"! Allowed domains: {len(allowed_domains)}\n"
+        f"! Blocked domains: {n_blocked}\n"
+        f"! Allowed domains: {n_allowed}\n"
         f"! Total domains:   {total}\n"
         "! Generated: " + time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()) + "\n!\n"
     )
@@ -308,84 +313,22 @@ def write_output(blocked_domains, allowed_domains, out_dir, max_bytes):
         cur_lines.append(line)
         cur_size += b
 
-    for d in blocked_domains:
+    for (d,) in con.execute("SELECT domain FROM d WHERE kind=0 ORDER BY domain"):
         add_line(f"||{d}^\n")
-
-    for d in allowed_domains:
+    for (d,) in con.execute("SELECT domain FROM d WHERE kind=1 ORDER BY domain"):
         add_line(f"@@||{d}^\n")
 
     flush()
     return files
 
-def build_final_lists(blocked, allowed, platforms):
-    """القانون كله في مكان واحد، وبيترجع كمان الأرقام للطبع."""
-    final_blocked = set(blocked)
-    final_allowed = set(allowed)
-    stats = {
-        "platform_hits": set(),
-        "covered_by_allow": set(),
-        "redundant_blocked": set(),
-        "redundant_allowed": set(),
-    }
-
-    # 1. المواقع الكبيرة في PLATFORMS مبتتحظرش. بنشيلها من الحظر بس،
-    #    مش بنشيل آباء أي دومين تاني — عشان محرومش نحظر شبكات إعلانات زي
-    #    doubleclick.net لمجرد إن ليها سبدومينات محظورة.
-    keep_open = set(platforms) | {"www." + p for p in platforms}
-    stats["platform_hits"] = {d for d in final_blocked if d in keep_open}
-    final_blocked -= keep_open
-
-    if PLATFORM_MODE == "except":
-        under_platform = set()
-        for d in final_blocked:
-            for p in parent_domains(d):
-                if p in platforms:
-                    under_platform.add(d)
-                    break
-        stats["platform_hits"] |= under_platform
-        final_blocked -= under_platform
-        for p in sorted(platforms):
-            final_allowed.add(p)
-
-    # 2. أي دومين محظور بيغطيه استثناء موجود مش محتاج سطر (الاستثناء بيكسب)
-    for d in final_blocked:
-        if EXCEPTION_WINS and d in final_allowed:
-            stats["covered_by_allow"].add(d)
-            continue
-        for p in parent_domains(d):
-            if p in final_allowed:
-                stats["covered_by_allow"].add(d)
-                break
-    final_blocked -= stats["covered_by_allow"]
-    if not EXCEPTION_WINS:
-        final_allowed -= final_blocked
-
-    # 3. التوفير الآمن: دومين محظور وأبوه محظور كمان بيتشال، الأب بيغطيه
-    for d in final_blocked:
-        for p in parent_domains(d):
-            if p in final_blocked:
-                stats["redundant_blocked"].add(d)
-                break
-    final_blocked -= stats["redundant_blocked"]
-
-    # 4. نفس الحكاية للسماح: استثناء أبوه مسموح مش محتاج سطر لوحده
-    for d in final_allowed:
-        for p in parent_domains(d):
-            if p in final_allowed:
-                stats["redundant_allowed"].add(d)
-                break
-    final_allowed -= stats["redundant_allowed"]
-
-    return final_blocked, final_allowed, stats
-
 def main():
     print("=" * 60)
-    print("  Adguard-Adblock-only  |  Platforms kept open")
+    print("  Adguard-Adblock-only  |  Platforms kept open (low memory)")
     print("=" * 60)
 
     global PLATFORM_MODE
     if PLATFORM_MODE not in ("drop", "except"):
-        print(f"  ⚠️ PLATFORM_MODE غير معروف ({PLATFORM_MODE!r}) — هستخدم drop")
+        print(f"  \u26a0\ufe0f PLATFORM_MODE \u063a\u064a\u0631 \u0645\u0639\u0631\u0648\u0641 ({PLATFORM_MODE!r}) \u2014 \u0647\u0633\u062a\u062e\u062f\u0645 drop")
         PLATFORM_MODE = "drop"
 
     platforms = set()
@@ -394,13 +337,29 @@ def main():
         if valid_domain(p):
             platforms.add(p)
         else:
-            print(f"  ⚠️ تجاهلت دومين مش صالح في PLATFORMS: {p!r}")
+            print(f"  \u26a0\ufe0f \u062a\u062c\u0627\u0647\u0644\u062a \u062f\u0648\u0645\u064a\u0646 \u0645\u0634 \u0635\u0627\u0644\u062d \u0641\u064a PLATFORMS: {p!r}")
+
+    dbdir = tempfile.mkdtemp(prefix="adguard-build-")
+    con = sqlite3.connect(os.path.join(dbdir, "domains.db"))
+    con.execute("PRAGMA journal_mode=OFF")
+    con.execute("PRAGMA synchronous=OFF")
+    con.execute("PRAGMA cache_size=-16000")
+    con.execute("PRAGMA temp_store=FILE")
+    con.execute("PRAGMA mmap_size=0")
+    con.execute("CREATE TABLE d(domain TEXT, kind INTEGER, PRIMARY KEY(domain, kind)) WITHOUT ROWID")
+    con.execute("CREATE TABLE anc(domain TEXT, anc TEXT, PRIMARY KEY(domain, anc)) WITHOUT ROWID")
 
     session = build_session()
-    blocked, allowed = set(), set()
-
     urls = read_urls(LIST_FILE)
-    print(f"\n[+] عدد الروابط في list2.txt: {len(urls)}\n")
+    print(f"\n[+] \u0639\u062f\u062f \u0627\u0644\u0631\u0648\u0627\u0628\u0637 \u0641\u064a list2.txt: {len(urls)}\n")
+
+    batch = []
+
+    def put(domain, kind):
+        batch.append((domain, kind))
+        if len(batch) >= 20000:
+            con.executemany("INSERT OR IGNORE INTO d(domain, kind) VALUES(?,?)", batch)
+            batch.clear()
 
     for i, url in enumerate(urls, 1):
         print(f"[{i}/{len(urls)}] {url}")
@@ -418,40 +377,91 @@ def main():
                 if not part: continue
                 domain, allowed_flag = extract_domain(part)
                 if not domain: continue
+                put(domain, 1 if allowed_flag else 0)
+    if batch:
+        con.executemany("INSERT OR IGNORE INTO d(domain, kind) VALUES(?,?)", batch)
+        batch.clear()
+    con.commit()
 
-                if allowed_flag:
-                    allowed.add(domain)
-                else:
-                    blocked.add(domain)
+    # \u0627\u0644\u0622\u0628\u0627\u0621: \u0633\u0637\u0631 \u0644\u0643\u0644 \u062f\u0648\u0645\u064a\u0646 \u0645\u0639 \u0643\u0644 \u0623\u0628 \u062d\u0642\u064a\u0642\u064a (\u0645\u0646\u063a\u064a\u0631 \u0645\u0633\u062a\u0648\u064a\u0627\u062a \u0627\u0644\u0646\u0637\u0627\u0642 \u0627\u0644\u0639\u0627\u0645\u0629)
+    rows = []
+    for (domain,) in con.execute("SELECT DISTINCT domain FROM d"):
+        for p in parent_domains(domain):
+            rows.append((domain, p))
+        if len(rows) >= 20000:
+            con.executemany("INSERT OR IGNORE INTO anc(domain, anc) VALUES(?,?)", rows)
+            rows.clear()
+    if rows:
+        con.executemany("INSERT OR IGNORE INTO anc(domain, anc) VALUES(?,?)", rows)
+        rows.clear()
+    con.commit()
+    con.execute("CREATE INDEX i_anc ON anc(anc)")
+    con.commit()
 
-    # ═══════════════════════════════════════════════════════
-    # 🔥 تطبيق القانون على أي دومين في العالم:
-    # ═══════════════════════════════════════════════════════
-    final_blocked, final_allowed, stats = build_final_lists(blocked, allowed, platforms)
+    stats = {"platform_hits": 0, "covered_by_allow": 0, "redundant_blocked": 0, "redundant_allowed": 0}
 
-    final_blocked_list = sorted(final_blocked)
-    final_allowed_list = sorted(final_allowed)
+    # 1. \u0627\u0644\u0645\u0648\u0627\u0642\u0639 \u0627\u0644\u0643\u0628\u064a\u0631\u0629: \u0628\u062a\u062a\u0634\u0627\u0644 \u0645\u0646 \u0627\u0644\u062d\u0638\u0631 \u0628\u0633
+    con.execute("CREATE TEMP TABLE plat(domain TEXT PRIMARY KEY)")
+    keep_open = set(platforms) | {"www." + p for p in platforms}
+    con.executemany("INSERT OR IGNORE INTO plat(domain) VALUES(?)", [(p,) for p in keep_open])
+    stats["platform_hits"] = con.execute("SELECT COUNT(*) FROM d WHERE kind=0 AND domain IN (SELECT domain FROM plat)").fetchone()[0]
+    con.execute("DELETE FROM d WHERE kind=0 AND domain IN (SELECT domain FROM plat)")
+
+    if PLATFORM_MODE == "except":
+        n = con.execute("SELECT COUNT(*) FROM d WHERE kind=0 AND domain IN (SELECT anc FROM anc JOIN plat ON anc.anc=plat.domain)").fetchone()[0]
+        stats["platform_hits"] += n
+        con.execute("DELETE FROM d WHERE kind=0 AND domain IN (SELECT anc FROM anc JOIN plat ON anc.anc=plat.domain)")
+        con.executemany("INSERT OR IGNORE INTO d(domain, kind) VALUES(?,1)", [(p,) for p in platforms])
+
+    # 2. \u0645\u062d\u0638\u0648\u0631 \u0628\u064a\u063a\u0637\u064a\u0647 \u0627\u0633\u062a\u062b\u0646\u0627\u0621
+    con.execute("CREATE TEMP TABLE cov(domain TEXT PRIMARY KEY)")
+    if EXCEPTION_WINS:
+        con.execute("INSERT OR IGNORE INTO cov SELECT domain FROM d WHERE kind=0 AND domain IN (SELECT domain FROM d WHERE kind=1)")
+    con.execute("INSERT OR IGNORE INTO cov SELECT d.domain FROM d JOIN anc ON anc.domain=d.domain JOIN d a ON a.domain=anc.anc AND a.kind=1 WHERE d.kind=0")
+    stats["covered_by_allow"] = con.execute("SELECT COUNT(*) FROM cov").fetchone()[0]
+    con.execute("DELETE FROM d WHERE kind=0 AND domain IN (SELECT domain FROM cov)")
+    if not EXCEPTION_WINS:
+        con.execute("DELETE FROM d WHERE kind=1 AND domain IN (SELECT domain FROM d WHERE kind=0)")
+
+    # 3. \u0627\u0644\u062a\u0648\u0641\u064a\u0631 \u0627\u0644\u0622\u0645\u0646: \u0627\u0628\u0646 \u0645\u062d\u0638\u0648\u0631 \u0648\u0623\u0628\u0648\u0647 \u0645\u062d\u0638\u0648\u0631
+    con.execute("CREATE TEMP TABLE red(domain TEXT PRIMARY KEY)")
+    con.execute("INSERT OR IGNORE INTO red SELECT d.domain FROM d JOIN anc ON anc.domain=d.domain JOIN d p ON p.domain=anc.anc AND p.kind=0 WHERE d.kind=0")
+    stats["redundant_blocked"] = con.execute("SELECT COUNT(*) FROM red").fetchone()[0]
+    con.execute("DELETE FROM d WHERE kind=0 AND domain IN (SELECT domain FROM red)")
+
+    # 4. \u0646\u0641\u0633 \u0627\u0644\u062d\u0643\u0627\u064a\u0629 \u0644\u0644\u0633\u0645\u0627\u062d
+    con.execute("CREATE TEMP TABLE reda(domain TEXT PRIMARY KEY)")
+    con.execute("INSERT OR IGNORE INTO reda SELECT d.domain FROM d JOIN anc ON anc.domain=d.domain JOIN d p ON p.domain=anc.anc AND p.kind=1 WHERE d.kind=1")
+    stats["redundant_allowed"] = con.execute("SELECT COUNT(*) FROM reda").fetchone()[0]
+    con.execute("DELETE FROM d WHERE kind=1 AND domain IN (SELECT domain FROM reda)")
+    con.commit()
+
+    n_blocked = con.execute("SELECT COUNT(*) FROM d WHERE kind=0").fetchone()[0]
+    n_allowed = con.execute("SELECT COUNT(*) FROM d WHERE kind=1").fetchone()[0]
 
     print("\n" + "=" * 60)
-    print(f"  🚫 الدومينات المحظورة: {len(final_blocked_list):,}")
-    print(f"  ✅ الدومينات المسموحة: {len(final_allowed_list):,}")
-    print(f"  🛡️ مواقع اتفتحت (PLATFORMS): {len(stats['platform_hits']):,}")
-    print(f"  🧹 محظورين اتشالوا لأن استثناء بيغطيهم: {len(stats['covered_by_allow']):,}")
-    print(f"  🧹 أبناء محظورين اتشالوا (الأب محظور): {len(stats['redundant_blocked']):,}")
-    print(f"  🧹 استثناءات مكررة اتشالت: {len(stats['redundant_allowed']):,}")
+    print(f"  \U0001f6ab \u0627\u0644\u062f\u0648\u0645\u064a\u0646\u0627\u062a \u0627\u0644\u0645\u062d\u0638\u0648\u0631\u0629: {n_blocked:,}")
+    print(f"  \u2705 \u0627\u0644\u062f\u0648\u0645\u064a\u0646\u0627\u062a \u0627\u0644\u0645\u0633\u0645\u0648\u062d\u0629: {n_allowed:,}")
+    print(f"  \U0001f6e1\ufe0f \u0645\u0648\u0627\u0642\u0639 \u0627\u062a\u0641\u062a\u062d\u062a (PLATFORMS): {stats['platform_hits']:,}")
+    print(f"  \U0001f9f9 \u0645\u062d\u0638\u0648\u0631\u064a\u0646 \u0627\u062a\u0634\u0627\u0644\u0648\u0627 \u0644\u0623\u0646 \u0627\u0633\u062a\u062b\u0646\u0627\u0621 \u0628\u064a\u063a\u0637\u064a\u0647\u0645: {stats['covered_by_allow']:,}")
+    print(f"  \U0001f9f9 \u0623\u0628\u0646\u0627\u0621 \u0645\u062d\u0638\u0648\u0631\u064a\u0646 \u0627\u062a\u0634\u0627\u0644\u0648\u0627 (\u0627\u0644\u0623\u0628 \u0645\u062d\u0638\u0648\u0631): {stats['redundant_blocked']:,}")
+    print(f"  \U0001f9f9 \u0627\u0633\u062a\u062b\u0646\u0627\u0621\u0627\u062a \u0645\u0643\u0631\u0631\u0629 \u0627\u062a\u0634\u0627\u0644\u062a: {stats['redundant_allowed']:,}")
     print("=" * 60)
 
-    print("\n[+] كتابة الملفات...")
-    files = write_output(final_blocked_list, final_allowed_list, OUT_DIR, MAX_BYTES)
+    print("\n[+] \u0643\u062a\u0627\u0628\u0629 \u0627\u0644\u0645\u0644\u0641\u0627\u062a...")
+    files = write_output(con, OUT_DIR, MAX_BYTES, n_blocked, n_allowed)
+    con.close()
+    shutil.rmtree(dbdir, ignore_errors=True)
+
     for f in files:
         size = os.path.getsize(f)
-        print(f"    ✅ {f}  ({size/1024/1024:.2f} MB)")
-        print("    🔍 معاينة (أول 5 أسطر):")
+        print(f"    \u2705 {f}  ({size/1024/1024:.2f} MB)")
+        print("    \U0001f50d \u0645\u0639\u0627\u064a\u0646\u0629 (\u0623\u0648\u0644 5 \u0623\u0633\u0637\u0631):")
         with open(f, "r", encoding="utf-8") as preview:
             for _ in range(5):
                 print(f"       {preview.readline().strip()}")
 
-    print("\n[✓] خلص بنجاح")
+    print("\n[\u2713] \u062e\u0644\u0635 \u0628\u0646\u062c\u0627\u062d")
 
 if __name__ == "__main__":
     main()
