@@ -4,7 +4,7 @@
 ! Blocked domains: 1261647
 ! Allowed domains: 536
 ! Total domains:   1262183
-! Generated: 2026-12-31 15:46:50 UTC
+! Generated: 2026-12-31 16:00:36 UTC
 !
 ||0-1.ir^
 ||0-10-7.casino^
